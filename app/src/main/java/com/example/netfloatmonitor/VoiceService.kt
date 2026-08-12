@@ -80,7 +80,7 @@ class VoiceService : Service() {
     
     private val jitterBuffer = mutableListOf<ByteArray>()
     // 优化：扩大抖动缓冲区，防丢包抖动杂音
-    private const val MAX_JITTER_BUFFER = 6
+    private val MAX_JITTER_BUFFER = 6
 
     // 优化：改用 HashSet 提升 $O(1)$ 过滤效率
     private val localIpAddresses = HashSet<String>()
