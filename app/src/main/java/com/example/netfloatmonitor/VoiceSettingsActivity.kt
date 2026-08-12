@@ -70,9 +70,7 @@ class VoiceSettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         
-        // ===== 使用代码动态创建布局，避免 XML 问题 =====
         setupUI()
-        
         loadConfig()
         registerReceivers()
         setupListeners()
@@ -87,7 +85,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
             setPadding(32, 32, 32, 32)
         }
 
-        // 标题
         val titleView = TextView(this).apply {
             text = "🎤 语音对讲设置"
             textSize = 24f
@@ -95,7 +92,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(titleView)
 
-        // 组播地址
         val ipLabel = TextView(this).apply {
             text = "组播地址"
             textSize = 16f
@@ -108,7 +104,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(etMulticastIp)
 
-        // 组播端口
         val portLabel = TextView(this).apply {
             text = "组播端口"
             textSize = 16f
@@ -122,21 +117,20 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(etMulticastPort)
 
-        // 编解码格式
         val codecLabel = TextView(this).apply {
-            text = "编解码格式 (PCM/G.711/Opus)"
+            text = "编解码格式 (G.711/Opus/PCM)"
             textSize = 16f
             setPadding(0, 24, 0, 0)
         }
         rootLayout.addView(codecLabel)
 
+        // 优化：默认设置为 G.711 以节约网络带宽并降低杂音
         etCodec = EditText(this).apply {
-            setText("PCM")
+            setText("G.711")
             setPadding(16, 16, 16, 16)
         }
         rootLayout.addView(etCodec)
 
-        // 采样率
         val sampleLabel = TextView(this).apply {
             text = "采样率 (8kHz/16kHz)"
             textSize = 16f
@@ -150,7 +144,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(etSampleRate)
 
-        // 提示音开关
         val switchLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 24, 0, 0)
@@ -167,7 +160,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         switchLayout.addView(switchPrompt)
         rootLayout.addView(switchLayout)
 
-        // 状态显示
         val statusLabel = TextView(this).apply {
             text = "📊 实时状态"
             textSize = 18f
@@ -188,7 +180,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(tvVoiceRole)
 
-        // 按钮区域
         val btnLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 32, 0, 0)
@@ -212,7 +203,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         btnLayout.addView(btnVoiceStop)
         rootLayout.addView(btnLayout)
 
-        // PTT 按钮
         btnPtt = Button(this).apply {
             text = "🔇 静音"
             textSize = 16f
@@ -227,7 +217,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(btnPtt)
 
-        // 提示信息
         val hint1 = TextView(this).apply {
             text = "💡 role=0 飞行员模式（可讲话）"
             textSize = 13f
@@ -241,7 +230,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         }
         rootLayout.addView(hint2)
 
-        // 返回按钮
         val backBtn = Button(this).apply {
             text = "← 返回"
             textSize = 16f
@@ -250,7 +238,6 @@ class VoiceSettingsActivity : AppCompatActivity() {
         backBtn.setOnClickListener { finish() }
         rootLayout.addView(backBtn)
 
-        // 将根布局放入 ScrollView
         val scrollView = ScrollView(this).apply {
             addView(rootLayout)
         }
@@ -262,7 +249,8 @@ class VoiceSettingsActivity : AppCompatActivity() {
             val sp = getSharedPreferences("voice_config", Context.MODE_PRIVATE)
             etMulticastIp.setText(sp.getString("multicast_ip", "224.0.0.1"))
             etMulticastPort.setText(sp.getString("multicast_port", "50000"))
-            etCodec.setText(sp.getString("codec", "PCM"))
+            // 默认推荐 G.711
+            etCodec.setText(sp.getString("codec", "G.711"))
             etSampleRate.setText(sp.getString("sample_rate", "8kHz"))
             switchPrompt.isChecked = sp.getBoolean("prompt_enabled", true)
         } catch (e: Exception) {
