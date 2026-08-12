@@ -11,6 +11,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -36,7 +38,9 @@ class VoiceService : Service() {
         private const val PCM_ENCODING = AudioFormat.ENCODING_PCM_16BIT
         private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
         private const val CHANNEL_OUT_CONFIG = AudioFormat.CHANNEL_OUT_MONO
-        private const val PACKET_DURATION_MS = 60
+        
+        // 优化：从 60ms 降低到 20ms，降低发包延迟与突发码率
+        private const val PACKET_DURATION_MS = 20
         private const val HEADER_SIZE = 9
     }
 
@@ -54,14 +58,18 @@ class VoiceService : Service() {
     private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     
+    // 降噪与自动增益组件
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var agc: AutomaticGainControl? = null
+    
     private var receiveThread: Thread? = null
     private var sendThread: Thread? = null
     private var playThread: Thread? = null
     
     private var sampleRate: Int = 8000
-    private var codecType: String = "PCM"
+    private var codecType: String = "G.711" // 默认优先使用压缩格式
     private var promptEnabled: Boolean = true
-    private var audioCodec: AudioCodec = PcmCodec()
+    private var audioCodec: AudioCodec = G711Codec()
     private var packetSeq: Int = 0
     
     private lateinit var promptPlayer: VoicePromptPlayer
@@ -71,12 +79,12 @@ class VoiceService : Service() {
     private var currentRoleFromJson: Int = 1
     
     private val jitterBuffer = mutableListOf<ByteArray>()
-    private val MAX_JITTER_BUFFER = 3
+    // 优化：扩大抖动缓冲区，防丢包抖动杂音
+    private const val MAX_JITTER_BUFFER = 6
 
-    // ===== 本机 IP 列表 =====
-    private val localIpAddresses = mutableListOf<String>()
+    // 优化：改用 HashSet 提升 $O(1)$ 过滤效率
+    private val localIpAddresses = HashSet<String>()
     
-    // ===== 当前使用的网卡 =====
     private var selectedNetworkInterface: NetworkInterface? = null
 
     private val roleReceiver = object : BroadcastReceiver() {
@@ -107,7 +115,6 @@ class VoiceService : Service() {
         Log.d(TAG, "VoiceService onCreate")
         createNotificationChannel()
         
-        // ===== 获取本机 IP 和网卡 =====
         collectNetworkInfo()
         
         promptPlayer = VoicePromptPlayer(this)
@@ -127,9 +134,9 @@ class VoiceService : Service() {
         )
     }
 
-    // ===== 获取网络信息 =====
     private fun collectNetworkInfo() {
         try {
+            localIpAddresses.clear()
             val networkInterfaces = NetworkInterface.getNetworkInterfaces()
             while (networkInterfaces.hasMoreElements()) {
                 val ni = networkInterfaces.nextElement()
@@ -139,7 +146,6 @@ class VoiceService : Service() {
                     val hostAddress = address.hostAddress ?: continue
                     if (!hostAddress.contains(":") && !hostAddress.startsWith("127.")) {
                         localIpAddresses.add(hostAddress)
-                        // 记录第一个非回环网卡
                         if (selectedNetworkInterface == null && ni.isUp) {
                             selectedNetworkInterface = ni
                             Log.d(TAG, "✅ 选中网卡: ${ni.displayName}, IP: $hostAddress")
@@ -147,7 +153,7 @@ class VoiceService : Service() {
                     }
                 }
             }
-            Log.d(TAG, "本机 IP 列表: $localIpAddresses")
+            Log.d(TAG, "本机 IP 集合: $localIpAddresses")
         } catch (e: Exception) {
             Log.e(TAG, "获取网络信息失败: ${e.message}")
         }
@@ -159,7 +165,7 @@ class VoiceService : Service() {
         when (action) {
             "START" -> {
                 multicastPort = intent.getIntExtra("MULTICAST_PORT", 50000)
-                codecType = intent.getStringExtra("CODEC") ?: "PCM"
+                codecType = intent.getStringExtra("CODEC") ?: "G.711"
                 val sampleRateStr = intent.getStringExtra("SAMPLE_RATE") ?: "8kHz"
                 sampleRate = if (sampleRateStr.contains("16")) 16000 else 8000
                 promptEnabled = intent.getBooleanExtra("PROMPT_ENABLED", true)
@@ -193,12 +199,10 @@ class VoiceService : Service() {
         try {
             startForeground(NOTIFICATION_ID, createNotification())
 
-            // ===== 创建组播Socket并绑定到指定网卡 =====
             multicastSocket = MulticastSocket(multicastPort).apply {
                 reuseAddress = true
                 setTimeToLive(32)
                 
-                // ===== 关键修复：绑定到选中的网卡 =====
                 selectedNetworkInterface?.let { ni ->
                     try {
                         setNetworkInterface(ni)
@@ -248,6 +252,14 @@ class VoiceService : Service() {
         sendThread = null
         playThread?.interrupt()
         playThread = null
+
+        // 释放音频降噪效果器
+        try {
+            noiseSuppressor?.release()
+            agc?.release()
+        } catch (e: Exception) { /* ignore */ }
+        noiseSuppressor = null
+        agc = null
 
         audioRecord?.let {
             try { it.stop(); it.release() } catch (e: Exception) { /* ignore */ }
@@ -346,8 +358,10 @@ class VoiceService : Service() {
         }
 
         val bufferSize = minBufferSize * 2
+        
+        // 优化：改为 VOICE_COMMUNICATION 激活硬件降噪和回声消除
         audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
             sampleRate,
             CHANNEL_CONFIG,
             PCM_ENCODING,
@@ -355,9 +369,9 @@ class VoiceService : Service() {
         )
 
         if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
-            Log.e(TAG, "AudioRecord初始化失败，尝试使用DEFAULT音频源")
+            Log.e(TAG, "AudioRecord初始化失败，降级使用 MIC 音频源")
             audioRecord = AudioRecord(
-                MediaRecorder.AudioSource.DEFAULT,
+                MediaRecorder.AudioSource.MIC,
                 sampleRate,
                 CHANNEL_CONFIG,
                 PCM_ENCODING,
@@ -367,6 +381,27 @@ class VoiceService : Service() {
                 Log.e(TAG, "AudioRecord再次初始化失败")
                 audioRecord = null
                 return
+            }
+        }
+        
+        // 优化：开启软件降噪与自动增益（如硬件支持）
+        val audioSessionId = audioRecord?.audioSessionId ?: 0
+        if (audioSessionId != 0) {
+            try {
+                if (NoiseSuppressor.isAvailable()) {
+                    noiseSuppressor = NoiseSuppressor.create(audioSessionId)?.apply {
+                        enabled = true
+                    }
+                    Log.d(TAG, "✅ 软件降噪 (NoiseSuppressor) 已启用")
+                }
+                if (AutomaticGainControl.isAvailable()) {
+                    agc = AutomaticGainControl.create(audioSessionId)?.apply {
+                        enabled = true
+                    }
+                    Log.d(TAG, "✅ 自动增益 (AGC) 已启用")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "初始化音频效果器异常: ${e.message}")
             }
         }
         
@@ -388,8 +423,9 @@ class VoiceService : Service() {
 
         val bufferSize = minBufferSize * 4
         
+        // 优化：改为 USAGE_VOICE_COMMUNICATION 匹配语音通话管道，防止音效失真
         val audioAttributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
@@ -421,7 +457,7 @@ class VoiceService : Service() {
             val buffer = ByteArray(4096)
             val packet = DatagramPacket(buffer, buffer.size)
 
-            Log.d(TAG, "📥 接收线程启动，本机 IP 黑名单: $localIpAddresses")
+            Log.d(TAG, "📥 接收线程启动，本机 IP 过滤列表: $localIpAddresses")
 
             while (isRunning.get() && !Thread.currentThread().isInterrupted) {
                 try {
@@ -429,15 +465,8 @@ class VoiceService : Service() {
                     
                     val senderIp = packet.address?.hostAddress ?: ""
                     
-                    var isSelf = false
-                    for (localIp in localIpAddresses) {
-                        if (senderIp == localIp) {
-                            isSelf = true
-                            break
-                        }
-                    }
-                    
-                    if (isSelf) {
+                    // 优化：使用 HashSet.contains 提高搜索性能
+                    if (localIpAddresses.contains(senderIp)) {
                         continue
                     }
                     
@@ -453,7 +482,7 @@ class VoiceService : Service() {
                                 0 -> "PCM"
                                 1 -> "G.711"
                                 2 -> "Opus"
-                                else -> "PCM"
+                                else -> "G.711"
                             }
                         )
                         
@@ -518,7 +547,7 @@ class VoiceService : Service() {
                 try {
                     val audioRecord = audioRecord
                     if (audioRecord == null || audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-                        Thread.sleep(100)
+                        Thread.sleep(50)
                         continue
                     }
 
@@ -551,7 +580,7 @@ class VoiceService : Service() {
                                 "PCM" -> 0
                                 "G.711" -> 1
                                 "Opus" -> 2
-                                else -> 0
+                                else -> 1
                             }
                             packetData[8] = codecId.toByte()
                             
@@ -567,7 +596,7 @@ class VoiceService : Service() {
                             multicastSocket?.send(packet)
                             
                             sendCount++
-                            if (sendCount % 10 == 0) {
+                            if (sendCount % 20 == 0) {
                                 Log.d(TAG, "📤 已发送组播包 #$packetSeq, 大小: ${packetData.size} 字节 -> ${multicastGroup?.hostAddress}:$multicastPort")
                             }
                         }
